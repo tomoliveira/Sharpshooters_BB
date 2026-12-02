@@ -161,6 +161,14 @@
       "date": "2026-11-10",
       "path": "studies/ratings-impact.md",
       "summary": "Study plan: which skills, by position, drive match ratings and wins, per salary dollar. On hold until the new BuzzerBeater site is mapped."
+    },
+    {
+      "id": "investment-payback",
+      "group": "research",
+      "title": "Investment payback: arena designs vs. merchandise store",
+      "date": "2026-12-02",
+      "path": "studies/investment-payback.md",
+      "summary": "Arena designs 2-3 ($200k, $4,762/wk) pay back in 42 weeks, ahead of designs 4-7 (56) and 8-11 (84). The merchandise store comes next at 100-114 weeks. Redesigns aren't refunded."
     }
   ]
 }
