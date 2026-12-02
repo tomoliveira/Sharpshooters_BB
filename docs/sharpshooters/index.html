@@ -687,6 +687,16 @@
     </div>
   </section>
 
+  <section class="block" style="margin-top:24px;">
+    <div class="block-head">
+      <h2>Promotion race<span class="info-tip" tabindex="0" role="note" aria-label="About this section">&#9432;<span class="tip-bubble"><span class="tag tag-official">Official API</span> Our conference table from standings.aspx. <span class="tag tag-calc">Calculated</span> Games left = 22 league games minus games played. GB 4th = games behind the 4th-placed team. Clinched top 4 = fewer than 4 other teams can still reach our current win total; Out of top 4 = 4 or more teams already have more wins than we can reach (ties are never counted as clinched). Remaining opp. power = the average Power score (Overview power rankings) of each team&rsquo;s unplayed regular-season opponents from its schedule.aspx; the count shows how many of those opponents have a score.<br><br><span class="tag tag-official">Game Manual &middot; Standings</span> The top 4 of each conference make the playoffs; 5th, 6th and 7th play relegation series and the 8th goes down automatically. The division champion is promoted, and extra promotion spots go to the best regular-season records. Promotion into Division II pays a one-time $750,000.</span></span></h2>
+      <span class="auto-badge">Auto-updated daily</span>
+    </div>
+    <!-- AUTO:PROMOTION_RACE -->
+    <p class="block-note">Loading live data…</p>
+    <!-- /AUTO:PROMOTION_RACE -->
+  </section>
+
   <!-- AUTO:RECOMMENDATIONS -->
   <p class="block-note">Loading live data…</p>
   <!-- /AUTO:RECOMMENDATIONS -->
@@ -751,6 +761,16 @@
       <!-- AUTO:SEASON_PROJECTION -->
       <p class="block-note">Loading live data…</p>
       <!-- /AUTO:SEASON_PROJECTION -->
+    </section>
+
+    <section class="block">
+      <div class="block-head">
+        <h2>Salary floor headroom<span class="info-tip" tabindex="0" role="note" aria-label="About this section">&#9432;<span class="tip-bubble"><span class="tag tag-official">Game Manual &middot; Economy</span> &ldquo;If your players earn less than this total, this minimum salary will be deducted anyway.&rdquo; The floor is a share of the league&rsquo;s TV money: Division I 241.5%, II 187%, III 130%, IV 100%, V and VI 70%. It &ldquo;does not apply to a manager&rsquo;s first club for its first 24 weeks.&rdquo;<br><br><span class="tag tag-calc">Calculated</span> Floor = that percentage &times; the latest TV money payment in the economy ledger. Current roster payroll = the sum of every rostered player&rsquo;s salary from roster.aspx today. The table lists each weekly economy update this report has stored. <span class="tag tag-rec">[Inference]</span> The 24-week grace period is counted from the date the current manager took over (teams/sharpshooters/config.json, club_since) and assumes this is the manager&rsquo;s first club.</span></span></h2>
+        <span class="auto-badge">Auto-updated daily</span>
+      </div>
+      <!-- AUTO:SALARY_FLOOR -->
+      <p class="block-note">Loading live data…</p>
+      <!-- /AUTO:SALARY_FLOOR -->
     </section>
 
     <section class="block">
@@ -852,6 +872,16 @@
       <!-- AUTO:MINUTES_VS_MONEY -->
       <p class="block-note">Loading live data…</p>
       <!-- /AUTO:MINUTES_VS_MONEY -->
+    </section>
+
+    <section class="block">
+      <div class="block-head">
+        <h2>Game Shape watch<span class="info-tip" tabindex="0" role="note" aria-label="About this section">&#9432;<span class="tip-bubble"><span class="tag tag-official">Official API</span> Game Shape from roster.aspx, one column per training week (Friday reset), read from the last daily snapshot of that week; the minutes under it are that week&rsquo;s total minutes at any position from boxscore.aspx. Season trend = shape now minus the first in-season week shown.<br><br><span class="tag tag-official">Game Manual &middot; Training</span> &ldquo;Players who do not play much each week tend to lose focus and their Game Shape will be sloppy. Players who play too much in a week will get tired and their Game Shape will also be low-quality. These changes are gradual, and will build up over a few weeks&rsquo; time.&rdquo; The manual gives no exact minute limits, so none are applied here. The first training update of each season resets everyone to the same starting shape.</span></span></h2>
+        <span class="auto-badge">Auto-updated daily</span>
+      </div>
+      <!-- AUTO:GAME_SHAPE -->
+      <p class="block-note">Loading live data…</p>
+      <!-- /AUTO:GAME_SHAPE -->
     </section>
 
   </div>
@@ -2474,13 +2504,20 @@
   var TEAM_KEY = "sharpshooters";
   var AUTO_MARKERS = ["META", "OVERVIEW_STATS", "RECOMMENDATIONS", "INVESTMENTS", "ROSTER_SKILLS",
     "ROSTER_BY_POSITION", "TRAINING_CARDS", "TRANSACTION_LEDGER", "FINANCE_WEEKLY",
-    "SEASON_PROJECTION", "ROSTER_CHANGES", "STAFF", "MINUTES_VS_MONEY", "ARENA_GLANCE", "ARENA_PRICE_BARS", "LEAGUE_ARENAS", "NEXT_GAME", "LEAGUE_TOP_PLAYERS"];
+    "SEASON_PROJECTION", "ROSTER_CHANGES", "STAFF", "MINUTES_VS_MONEY", "ARENA_GLANCE", "ARENA_PRICE_BARS", "LEAGUE_ARENAS", "NEXT_GAME", "LEAGUE_TOP_PLAYERS",
+    "GAME_SHAPE", "SALARY_FLOOR", "PROMOTION_RACE"];
 
   function patch(sourceHtml, fragments) {
     var out = sourceHtml;
     for (var i = 0; i < AUTO_MARKERS.length; i++) {
       var name = AUTO_MARKERS[i];
-      if (!(name in fragments)) continue;
+      if (!(name in fragments)) {
+        // A section added after the latest snapshot was written: say so
+        // instead of leaving it on "Loading live data…" until the next run.
+        out = out.replace(new RegExp("<!-- AUTO:" + name + " -->[\\s\\S]*?<!-- /AUTO:" + name + " -->"),
+          "<!-- AUTO:" + name + ' --><p class="block-note">This section fills in after the next daily update.</p><!-- /AUTO:' + name + " -->");
+        continue;
+      }
       var re = new RegExp("<!-- AUTO:" + name + " -->[\\s\\S]*?<!-- /AUTO:" + name + " -->");
       out = out.replace(re, "<!-- AUTO:" + name + " -->" + fragments[name] + "<!-- /AUTO:" + name + " -->");
     }

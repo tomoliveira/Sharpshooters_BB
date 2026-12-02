@@ -162,6 +162,8 @@ LOGIN = os.environ.get("BB_LOGIN")
 CODE = os.environ.get("BB_CODE")
 TEAM_KEY = "default"
 
+CLUB_SINCE = None
+
 def load_team_config(config_path):
     """Apply a per-team config JSON over the module-level defaults above.
     Must run before build_report()/login() - everything it touches is read
@@ -183,6 +185,9 @@ def load_team_config(config_path):
     TRAINEE_SCORE_POPS_SO_FAR = cfg.get("trainee_score_pops_so_far", TRAINEE_SCORE_POPS_SO_FAR)
     SEASON_WEEKS_REMAINING = cfg.get("season_weeks_remaining", SEASON_WEEKS_REMAINING)
     TEAM_KEY = cfg.get("team_key") or Path(config_path).stem
+    # Date the current manager took the club over (salary-floor grace period).
+    global CLUB_SINCE
+    CLUB_SINCE = cfg.get("club_since")
     # Separate env var names let one environment hold credentials for several
     # teams at once (each BuzzerBeater login owns exactly one team, so a
     # multi-team setup needs one BB_LOGIN/BB_CODE pair per team). Defaults to
@@ -992,7 +997,7 @@ def extract_data(conn, team_key, teaminfo, roster, economy, schedule, standings,
         home_id = home.get("id") if home is not None else None
         away_score = away.findtext("score") if away is not None else None
         home_score = home.findtext("score") if home is not None else None
-        row = {"start": start, "away": away_name, "home": home_name}
+        row = {"start": start, "away": away_name, "home": home_name, "type": m.get("type")}
         if away_score is not None and home_score is not None:
             recent.append({**row, "away_score": away_score, "home_score": home_score})
         else:
@@ -1024,7 +1029,7 @@ def extract_data(conn, team_key, teaminfo, roster, economy, schedule, standings,
             for i, t in enumerate(teams, start=1):
                 try: diff = int(t.findtext("pf")) - int(t.findtext("pa"))
                 except (TypeError, ValueError): diff = None
-                data["standings"]["rows"].append({"rank": i, "name": team_name(t), "wins": t.findtext("wins"),
+                data["standings"]["rows"].append({"rank": i, "id": t.get("id"), "name": team_name(t), "wins": t.findtext("wins"),
                                                      "losses": t.findtext("losses"), "diff": diff,
                                                      "is_us": t.get("id") == our_team_id})
             data["standings"]["found"] = True
@@ -1121,7 +1126,8 @@ def render_text(data):
 AUTO_MARKERS = ["META", "OVERVIEW_STATS", "RECOMMENDATIONS", "INVESTMENTS", "ROSTER_SKILLS", "ROSTER_BY_POSITION",
                 "TRAINING_CARDS", "TRANSACTION_LEDGER", "FINANCE_WEEKLY", "SEASON_PROJECTION",
                 "ROSTER_CHANGES", "STAFF", "MINUTES_VS_MONEY", "ARENA_GLANCE", "ARENA_PRICE_BARS",
-                "LEAGUE_ARENAS", "NEXT_GAME", "LEAGUE_TOP_PLAYERS"]
+                "LEAGUE_ARENAS", "NEXT_GAME", "LEAGUE_TOP_PLAYERS", "GAME_SHAPE", "SALARY_FLOOR",
+                "PROMOTION_RACE"]
 
 def esc(v):
     return html.escape(str(v)) if v is not None else ""
@@ -2359,6 +2365,379 @@ def auto_training_cards_html(data):
             'tick the Train? box next to a player in the Roster tab\'s skill table.</p>'
             '<div class="training-cards">' + "".join(out) + '</div>')
 
+# ---------------------------------------------------------------------------
+# Weekly-ideas build (2026-12-02, Tom approved ideas 1-3): Game Shape watch,
+# salary floor headroom, promotion race. Each one is computed from data the
+# daily job already stores (snapshot history, economy ledger, standings) plus
+# one new API read (each conference team's unplayed league games).
+# ---------------------------------------------------------------------------
+
+def _snapshot_history(conn, team_key, exclude_id=None, limit=200):
+    """(fetched_at, data) for this team's stored snapshots, oldest first."""
+    rows = conn.execute(
+        "SELECT id, fetched_at, data_json FROM snapshots WHERE team_key = ? ORDER BY id DESC LIMIT ?",
+        (team_key, limit)).fetchall()
+    out = []
+    for rid, fetched_at, dj in reversed(rows):
+        if exclude_id is not None and rid == exclude_id:
+            continue
+        try:
+            out.append((fetched_at, json.loads(dj)))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+# --- 1. Game Shape watch ----------------------------------------------------
+# Game Manual, Training: "Players who do not play much each week tend to lose
+# focus and their Game Shape will be sloppy. Players who play too much in a
+# week will get tired and their Game Shape will also be low-quality. These
+# changes are gradual, and will build up over a few weeks' time." The manual
+# gives no minute cutoffs, so this section shows trends and minutes side by
+# side and never claims a "right" number of minutes.
+GAME_SHAPE_WEEKS = 6
+# Manual, Training: "BuzzerBeater Madness, pickup games, private leagues,
+# BuzzerBeater's Best, the All-Star Game and national-team games do not"
+# count toward training minutes; BBM "do not count toward training or Game
+# Shape". Only the families seen in schedule.aspx so far are listed.
+GAME_SHAPE_EXCLUDED_FAMILIES = {"bbm", "pl"}
+
+def _training_week_start_for(dt_utc):
+    days_since_friday = (dt_utc.weekday() - 4) % 7
+    c = dt_utc.replace(hour=5, minute=0, second=0, microsecond=0) - timedelta(days=days_since_friday)
+    if c > dt_utc:
+        c -= timedelta(days=7)
+    return c
+
+def _snap_utc(fetched_at):
+    """Snapshot fetched_at is Brasília wall time ("YYYY-MM-DD HH:MM")."""
+    return datetime.strptime(fetched_at[:16], "%Y-%m-%d %H:%M").replace(tzinfo=BRASILIA_TZ).astimezone(timezone.utc)
+
+def build_game_shape_watch(history, data):
+    """Per on-roster player: Game Shape and total minutes for each of the
+    last GAME_SHAPE_WEEKS training weeks (Friday resets). A week's shape is
+    the value in the last snapshot taken in that week; its minutes are that
+    snapshot's running position_minutes total (the week's full total for
+    past weeks). Weeks before this season's first training update are
+    flagged, since the manual says that update resets everyone's shape."""
+    now_utc = _snap_utc(data["now"])
+    this_week = _training_week_start_for(now_utc)
+    weeks = [this_week - timedelta(days=7 * k) for k in range(GAME_SHAPE_WEEKS, -1, -1)]
+    season_start = (data.get("training_pops") or {}).get("season_start")
+    by_week, snap_time = {}, {}  # week_start -> data / time of the last snapshot in that week
+    game_starts = set()
+    for fetched_at, d in history + [(data["now"], data)]:
+        try:
+            t = _snap_utc(fetched_at)
+        except ValueError:
+            continue
+        ws = _training_week_start_for(t)
+        by_week[ws], snap_time[ws] = d, t
+        for m in (d.get("schedule") or {}).get("recent", []) + (d.get("schedule") or {}).get("upcoming", []):
+            if (m.get("type") or "").split(".")[0] in GAME_SHAPE_EXCLUDED_FAMILIES:
+                continue
+            dt = parse_bb_datetime(m.get("start", ""))
+            if dt:
+                game_starts.add(dt)
+    complete = {}  # week_start (Brasília date) -> full minutes recorded by a later run
+    for _, d in history + [(data["now"], data)]:
+        lw = d.get("position_minutes_last_week")
+        if lw and lw.get("minutes") is not None:
+            complete[lw["week_start"]] = lw["minutes"]
+    # A week's minutes are complete only if its last snapshot was taken after
+    # its last game had finished (a game is over well within 3 hours).
+    partial_weeks = set()
+    for ws, t in snap_time.items():
+        last_game = max((g for g in game_starts if ws <= g < ws + timedelta(days=7)), default=None)
+        if last_game and t < last_game + timedelta(hours=3) and ws != this_week:
+            partial_weeks.add(ws)
+    roles = data.get("player_roles") or {}
+    players = []
+    for card in data.get("training_cards") or []:
+        if not card.get("on_roster"):
+            continue
+        pid = card["playerid"]
+        series = []
+        for ws in weeks:
+            d = by_week.get(ws)
+            shape, minutes = None, None
+            if d is not None:
+                c = next((x for x in d.get("training_cards") or [] if x.get("playerid") == pid), None)
+                if c is not None:
+                    try: shape = int(c.get("game_shape"))
+                    except (TypeError, ValueError): shape = None
+                pm = (d.get("position_minutes") or {}).get(pid)
+                minutes = round(sum(pm.values())) if pm else (0 if d.get("position_minutes") is not None else None)
+            wkey = ws.astimezone(BRASILIA_TZ).strftime("%Y-%m-%d")
+            is_partial = ws in partial_weeks
+            if wkey in complete:
+                pm_full = complete[wkey].get(pid)
+                minutes, is_partial = (round(sum(pm_full.values())) if pm_full else 0), False
+            pre_season = bool(season_start and ws.astimezone(BRASILIA_TZ).strftime("%Y-%m-%d") < season_start)
+            series.append({"week": ws.astimezone(BRASILIA_TZ).strftime("%Y-%m-%d"), "shape": shape,
+                           "minutes": minutes, "pre_season": pre_season, "partial": is_partial})
+        # Observed in the stored snapshots: shape changes land at the Friday
+        # training update, so the shape seen during week W comes from the
+        # minutes of week W-1. Pair each week with those minutes.
+        for i in range(1, len(series)):
+            series[i]["prev_minutes"] = series[i - 1]["minutes"]
+            series[i]["prev_partial"] = series[i - 1]["partial"]
+        minutes_so_far = series[-1]["minutes"]
+        series = series[1:]
+        in_season = [s["shape"] for s in series if s["shape"] is not None and not s["pre_season"]]
+        trend = (in_season[-1] - in_season[0]) if len(in_season) >= 2 else None
+        players.append({"playerid": pid, "name": card.get("name"), "age": card.get("age"),
+                        "role": roles.get(pid), "series": series, "trend": trend,
+                        "shape_now": series[-1]["shape"], "minutes_so_far": minutes_so_far})
+    # Games in the current training week (the manual's three-game-week advice).
+    games_this_week = []
+    for m in (data.get("schedule") or {}).get("recent", []) + (data.get("schedule") or {}).get("upcoming", []):
+        dt = parse_bb_datetime(m.get("start", ""))
+        if (m.get("type") or "").split(".")[0] in GAME_SHAPE_EXCLUDED_FAMILIES:
+            continue
+        if dt and this_week <= dt < this_week + timedelta(days=7):
+            games_this_week.append({"start": m.get("start"), "type": m.get("type"),
+                                    "label": f'{m.get("away")} @ {m.get("home")}'})
+    return {"weeks": [w.astimezone(BRASILIA_TZ).strftime("%Y-%m-%d") for w in weeks[1:]],
+            "season_start": season_start, "players": players, "games_this_week": games_this_week}
+
+ROLE_ORDER = {"role": 0, "trainee": 1, "locker": 2, None: 3}
+ROLE_LABEL = {"role": "Role player", "trainee": "Trainee", "locker": "Locker room", None: "No role"}
+
+def auto_game_shape_html(data):
+    gs = data.get("game_shape_watch")
+    if not gs or not gs.get("players"):
+        return '<p class="block-note">Game Shape history not available yet.</p>'
+    weeks = gs["weeks"]
+    head = ('<th class="num" title="Minutes played so far in the current training week">Min. this wk</th>'
+            + "".join(f'<th class="num" style="white-space:nowrap">{"Now" if i == 0 else "Week of " + esc(w[5:])}</th>' for i, w in enumerate(reversed(weeks))))
+    rows = ""
+    for p in sorted(gs["players"], key=lambda p: (ROLE_ORDER.get(p["role"], 3), (p["trend"] if p["trend"] is not None else 0), p["name"] or "")):
+        cells = ""
+        for s in reversed(p["series"]):
+            if s["shape"] is None:
+                cells += '<td class="num sub">&ndash;</td>'
+                continue
+            style = ' style="opacity:.45"' if s["pre_season"] else ""
+            mins = (f'<br><span class="sub">{"&ge;" if s.get("prev_partial") else ""}{s["prev_minutes"]}&prime;</span>'
+                    if s.get("prev_minutes") is not None else "")
+            color = SKILL_COLOR_SCALE.get(s["shape"])
+            word = SKILL_WORD_SCALE.get(s["shape"], "")
+            cells += (f'<td class="num"{style} title="{esc(word)} ({s["shape"]})"><b style="color:var({color})">{s["shape"]}</b>{mins}</td>')
+        t = p["trend"]
+        if t is None: trend = '<span class="sub">&ndash;</span>'
+        elif t < 0: trend = f'<span style="color:var(--negative);font-weight:600">&darr; {t}</span>'
+        elif t > 0: trend = f'<span style="color:var(--positive);font-weight:600">&uarr; +{t}</span>'
+        else: trend = '<span class="sub">steady</span>'
+        rows += (f'<tr><td class="name-cell">{esc(p["name"])} <span class="sub">{esc(ROLE_LABEL.get(p["role"], "No role"))}, {esc(p["age"])}</span></td>'
+                 f'<td class="num" style="white-space:nowrap">{trend}</td>'
+                 f'<td class="num">{p["minutes_so_far"] if p.get("minutes_so_far") is not None else "&ndash;"}</td>{cells}</tr>')
+    n_games = len(gs.get("games_this_week") or [])
+    warn = ""
+    if n_games >= 3:
+        warn = (f'<div class="alert-card" style="margin:0 0 14px;"><b>{n_games} games this training week.</b> '
+                'The manual: "If you have three games in a week, you should consider rotating your players unless all three games are really important."</div>')
+    return (warn + '<div class="tbl-scroll"><table><thead><tr><th>Player</th><th class="num" title="Shape now minus the first in-season week shown">Trend</th>' + head +
+            '</tr></thead><tbody>' + rows + '</tbody></table></div>'
+            f'<p class="block-note">{n_games} game{"s" if n_games != 1 else ""} in the current training week. Each column is the Game Shape during that week; the minutes under it were played the week before, which is what that shape reflects (in the stored snapshots shape changes at the Friday training update). &ge; = a lower bound, because that week\'s last snapshot came before its last game. Faded = before this season\'s first training update, which resets everyone\'s shape.</p>')
+
+# --- 2. Salary floor headroom ------------------------------------------------
+# Game Manual, Economy: "you also agree to pay a minimum total salary ... If
+# your players earn less than this total, this minimum salary will be
+# deducted anyway." Percentages of the league's TV money by division level.
+SALARY_FLOOR_PCT = {1: 2.415, 2: 1.87, 3: 1.30, 4: 1.00, 5: 0.70, 6: 0.70}
+SALARY_FLOOR_GRACE_WEEKS = 24  # "does not apply to a manager's first club for its first 24 weeks"
+ROMAN = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6, "VII": 7, "VIII": 8}
+
+def division_level(league_name):
+    head = (league_name or "").split(".")[0].strip().upper()
+    return ROMAN.get(head)
+
+def build_salary_floor(history, data, club_since=None):
+    level = division_level((data.get("team") or {}).get("league"))
+    pct = SALARY_FLOOR_PCT.get(level)
+    # Weekly payments, deduped by payment date across every stored snapshot.
+    weeks = {}
+    for _, d in history + [(data["now"], data)]:
+        for t in (d.get("economy") or {}).get("transactions") or []:
+            if t.get("tag") in ("playerSalaries", "tvMoney"):
+                day = (t.get("date") or "")[:10]
+                if day:
+                    weeks.setdefault(day, {})[t["tag"]] = t.get("amount")
+    rows = []
+    for day in sorted(weeks):
+        w = weeks[day]
+        tv, pay = w.get("tvMoney"), w.get("playerSalaries")
+        if tv is None or pay is None:
+            continue
+        floor = round(pct * tv) if pct else None
+        rows.append({"date": day, "tv_money": tv, "payroll": -pay, "floor": floor,
+                     "gap": (floor + pay) if floor is not None else None})
+    roster_payroll = sum(float(c.get("salary") or 0) for c in data.get("training_cards") or [] if c.get("on_roster"))
+    latest_tv = rows[-1]["tv_money"] if rows else None
+    floor_now = round(pct * latest_tv) if (pct and latest_tv) else None
+    applies_from = None
+    if club_since:
+        try:
+            applies_from = (datetime.strptime(club_since, "%Y-%m-%d") + timedelta(weeks=SALARY_FLOOR_GRACE_WEEKS)).strftime("%Y-%m-%d")
+        except ValueError:
+            applies_from = None
+    return {"weeks_total": len(rows), "level": level, "league_div": ((data.get("team") or {}).get("league") or "").split(".")[0] or None, "pct": pct, "weeks": rows[-8:], "roster_payroll": roster_payroll,
+            "latest_tv": latest_tv, "floor_now": floor_now,
+            "headroom": (floor_now - roster_payroll) if floor_now is not None else None,
+            "club_since": club_since, "applies_from": applies_from, "today": data["now"][:10]}
+
+def auto_salary_floor_html(data):
+    sf = data.get("salary_floor")
+    if not sf or not sf.get("pct") or sf.get("floor_now") is None:
+        return '<p class="block-note">Salary floor not available (no TV money in the ledger yet, or unknown division).</p>'
+    head = sf["headroom"]
+    applies = sf.get("applies_from")
+    active = applies is None or sf["today"] >= applies
+    stats = (
+        '<div class="stat-row" style="margin:6px 0 16px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));">'
+        f'<div class="stat-card"><span class="sub">TV money / week</span><b class="mono">{money_html(sf["latest_tv"])}</b></div>'
+        f'<div class="stat-card"><span class="sub">Salary floor ({round(sf["pct"]*100, 1):g}% of TV, Div {esc(sf.get("league_div") or sf["level"])})</span><b class="mono">{money_html(sf["floor_now"])}</b></div>'
+        f'<div class="stat-card"><span class="sub">Current roster payroll</span><b class="mono">{money_html(sf["roster_payroll"])}</b></div>'
+        f'<div class="stat-card"><span class="sub">{"Room under the floor" if head >= 0 else "Above the floor by"}</span><b class="mono">{money_html(abs(head))}</b></div>'
+        '</div>')
+    if head > 0:
+        verdict = (f'Payroll is <b>{money_html(head)}</b> a week below the floor. '
+                   + ('While the floor applies, that much salary could be added at no extra weekly cost.' if active else
+                      f'Once the floor applies (from about <b>{esc(applies)}</b>), that much salary could be added at no extra weekly cost.'))
+    else:
+        verdict = f'Payroll is {money_html(-head)} a week above the floor, so the floor costs nothing extra.'
+    rows = "".join(
+        f'<tr><td style="white-space:nowrap">{esc(w["date"])}</td><td class="num">{money_html(w["tv_money"])}</td><td class="num">{money_html(w["floor"])}</td>'
+        f'<td class="num">{money_html(w["payroll"])}</td><td class="num {"debit" if (w["gap"] or 0) < 0 else ""}">{money_html(w["gap"])}</td></tr>'
+        for w in reversed(sf["weeks"]))
+    table = ('<div class="tbl-scroll" style="margin-top:12px;"><table style="min-width:0;"><thead><tr><th>Economy update</th><th class="num">TV money</th>'
+             '<th class="num">Floor</th><th class="num">Salaries charged</th><th class="num">Payroll vs floor</th></tr></thead><tbody>' + rows + '</tbody></table></div>')
+    evidence = ""
+    last = sf["weeks"][-1] if sf["weeks"] else None
+    if last and last["floor"] and last["payroll"] < last["floor"] and abs(last["payroll"] - sf["roster_payroll"]) < 1:
+        evidence = (f' The latest salary charge ({esc(last["date"])}, {money_html(last["payroll"])}) equals the roster payroll, '
+                    'not the floor, so the floor is not being charged yet.')
+    return stats + f'<p class="block-note">{verdict}{evidence}</p>' + table
+
+# --- 3. Promotion race --------------------------------------------------------
+# Game Manual, Standings: 22 league games; "The four top-ranked teams in each
+# conference will make it into the playoffs"; "The 8th seed in each
+# conference is automatically demoted, and the 5th-ranked team ... competes
+# with the 7th-ranked team from the other conference in a best-of-three
+# relegation series. 6th teams from both conferences will face each other."
+LEAGUE_GAMES = 22
+PLAYOFF_SPOTS = 4
+
+def _unplayed_league_matches(session, team_id):
+    """A team's not-yet-played regular-season league games from its
+    schedule.aspx (no score yet), with the opponent id."""
+    try:
+        sched = fetch(session, "schedule.aspx", {"teamid": team_id})
+    except (BBApiError, requests.RequestException):
+        return None
+    out = []
+    for m in sched.findall(".//match"):
+        if not (m.get("type") or "").startswith("league.rs"):
+            continue
+        away, home = m.find("awayTeam"), m.find("homeTeam")
+        if away is None or home is None or away.findtext("score") is not None or home.findtext("score") is not None:
+            continue
+        is_home = home.get("id") == team_id
+        out.append({"start": m.get("start", ""), "opp_id": away.get("id") if is_home else home.get("id"), "is_home": is_home})
+    return sorted(out, key=lambda r: r["start"])
+
+def fetch_conference_remaining(session, data):
+    return {r["id"]: _unplayed_league_matches(session, r["id"]) for r in data["standings"]["rows"] if r.get("id")}
+
+def build_promotion_race(data):
+    rows = [dict(r) for r in (data.get("standings") or {}).get("rows") or []]
+    if not rows:
+        return None
+    id_by_name = {r["name"]: r["id"] for r in data.get("division_rows") or []}
+    power = {r.get("team_id"): r.get("power_score") for r in data.get("power_rankings") or []}
+    ours = data.get("our_rating") or {}
+    if ours.get("team_id") and ours.get("power_score") is not None:
+        power.setdefault(ours["team_id"], ours["power_score"])
+    remaining = data.get("conference_remaining") or {}
+    for r in rows:
+        r["id"] = r.get("id") or id_by_name.get(r["name"])
+        r["w"], r["l"] = int(r.get("wins") or 0), int(r.get("losses") or 0)
+        r["gp"] = r["w"] + r["l"]
+        r["left"] = max(0, LEAGUE_GAMES - r["gp"])
+        r["max_w"] = r["w"] + r["left"]
+    rows.sort(key=lambda r: r["rank"])
+    fourth = rows[PLAYOFF_SPOTS - 1] if len(rows) >= PLAYOFF_SPOTS else None
+    for r in rows:
+        others = [o for o in rows if o is not r]
+        r["gb"] = ((fourth["w"] - r["w"]) + (r["l"] - fourth["l"])) / 2 if fourth else None
+        # Clinched: fewer than 4 other teams can even reach our current wins.
+        r["clinched_playoffs"] = sum(1 for o in others if o["max_w"] >= r["w"]) < PLAYOFF_SPOTS
+        # Out: at least 4 other teams already have more wins than we can reach.
+        r["out_of_playoffs"] = sum(1 for o in others if o["w"] > r["max_w"]) >= PLAYOFF_SPOTS
+        r["safe_from_last"] = any(o["max_w"] < r["w"] for o in others)
+        zone = "playoffs" if r["rank"] <= PLAYOFF_SPOTS else ("auto_drop" if r["rank"] == len(rows) else "play_down")
+        r["zone"] = zone
+        rem = remaining.get(r["id"])
+        if rem is None:
+            r["sos"], r["sos_n"], r["rem_listed"] = None, 0, None
+        else:
+            scores = [power.get(m["opp_id"]) for m in rem]
+            known = [s for s in scores if s is not None]
+            r["sos"] = sum(known) / len(known) if known else None
+            r["sos_n"], r["rem_listed"] = len(known), len(rem)
+    return {"rows": rows, "has_schedule": bool(remaining)}
+
+def _ordinal(n):
+    return "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+
+ZONE_LABEL = {"playoffs": "Playoffs", "play_down": "Play-down", "auto_drop": "Auto drop"}
+ZONE_STYLE = {"playoffs": "var(--positive)", "play_down": "var(--warning)", "auto_drop": "var(--negative)"}
+
+def auto_promotion_race_html(data):
+    pr = data.get("promotion_race")
+    if not pr:
+        return '<p class="block-note">Standings not available this run.</p>'
+    body = ""
+    for r in pr["rows"]:
+        status = []
+        if r["clinched_playoffs"]: status.append('<span style="color:var(--positive);font-weight:600">Clinched top 4</span>')
+        elif r["out_of_playoffs"]: status.append('<span style="color:var(--negative);font-weight:600">Out of top 4</span>')
+        if r["zone"] == "auto_drop" and r["safe_from_last"]: pass
+        gb = "&ndash;" if r["gb"] is None or r["gb"] <= 0 else f'{r["gb"]:g}'
+        sos = (f'{r["sos"]:.0f} <span class="sub">({r["sos_n"]}/{r["rem_listed"]})</span>' if r.get("sos") is not None
+               else '<span class="sub">after next daily run</span>' if not pr["has_schedule"] else '<span class="sub">&ndash;</span>')
+        body += (f'<tr{_row_attr(r)}><td class="num">{r["rank"]}</td><td class="name-cell">{esc(r["name"])}{_you(r)}</td>'
+                 f'<td class="num" style="white-space:nowrap">{r["w"]}-{r["l"]}</td>'
+                 f'<td style="white-space:nowrap"><span style="color:{ZONE_STYLE[r["zone"]]};font-weight:600">{ZONE_LABEL[r["zone"]]}</span>'
+                 f'{"<br>" + " ".join(status) if status else ""}</td>'
+                 f'<td class="num">{gb}</td><td class="num">{r["left"]}</td><td class="num">{sos}</td>'
+                 f'<td class="num">{r["diff"] if r["diff"] is not None else ""}</td></tr>')
+    us = next((r for r in pr["rows"] if r.get("is_us")), None)
+    summary = ""
+    if us:
+        n = len(pr["rows"])
+        if us["rank"] <= PLAYOFF_SPOTS:
+            fifth = pr["rows"][PLAYOFF_SPOTS] if n > PLAYOFF_SPOTS else None
+            lead = ((us["w"] - fifth["w"]) + (fifth["l"] - us["l"])) / 2 if fifth else None
+            pos = (f'We are {us["rank"]}{_ordinal(us["rank"])} at {us["w"]}-{us["l"]}, inside the playoff places'
+                   + (f', {lead:g} game{"s" if lead != 1 else ""} ahead of 5th' if lead is not None and lead > 0 else ', level with 5th' if lead == 0 else '') + '.')
+        else:
+            pos = f'We are {us["rank"]}{_ordinal(us["rank"])} at {us["w"]}-{us["l"]}, {us["gb"]:g} game{"s" if us["gb"] != 1 else ""} behind 4th.'
+        summary = (f'<p class="block-note" style="margin:0 0 10px;">{pos} {us["left"]} of {LEAGUE_GAMES} league games left. '
+                   'The manual: &ldquo;Avoid spending Crunch Times in the final weeks&rdquo;, since playoff and relegation games offer only Playoff Normal and Playoff Crunch Time.</p>')
+    return (summary + '<div class="tbl-scroll"><table><thead><tr><th class="num">#</th><th>Team</th><th class="num">W-L</th><th>Zone</th>'
+            '<th class="num">GB 4th</th><th class="num">Games left</th><th class="num">Remaining opp. power</th><th class="num">Diff</th></tr></thead><tbody>'
+            + body + '</tbody></table></div>')
+
+def enrich_offline(conn, team_key, data, exclude_id=None, club_since=None):
+    """Everything above that needs only stored data (no API) - used by the
+    daily job and by local tests that rebuild fragments from report.db."""
+    history = _snapshot_history(conn, team_key, exclude_id=exclude_id)
+    data["game_shape_watch"] = build_game_shape_watch(history, data)
+    data["salary_floor"] = build_salary_floor(history, data, club_since or CLUB_SINCE)
+    data["promotion_race"] = build_promotion_race(data)
+    return data
+
 def build_fragments(data):
     """Same marker->generator mapping the original patch_template() used,
     but returns {marker_name: html} instead of substituting into a template
@@ -2378,7 +2757,9 @@ def build_fragments(data):
                   "ARENA_GLANCE": auto_arena_glance_html, "ARENA_PRICE_BARS": auto_arena_price_bars_html,
                   "LEAGUE_ARENAS": auto_league_arenas_html,
                   "NEXT_GAME": auto_next_game_html,
-                  "LEAGUE_TOP_PLAYERS": auto_league_top_players_html}
+                  "LEAGUE_TOP_PLAYERS": auto_league_top_players_html,
+                  "GAME_SHAPE": auto_game_shape_html, "SALARY_FLOOR": auto_salary_floor_html,
+                  "PROMOTION_RACE": auto_promotion_race_html}
     return {name: generators[name](data) for name in AUTO_MARKERS}
 
 def most_recent_training_week_start(now_utc):
@@ -2394,7 +2775,7 @@ ALL_POSITIONS = ["PG", "SG", "SF", "PF", "C"]
 
 NON_TRAINING_MATCH_TYPES = {"bbm"}
 
-def fetch_weekly_position_minutes(session, schedule_root, our_team_id):
+def fetch_weekly_position_minutes(session, schedule_root, our_team_id, week_start_dt=None):
     """Sum each player's minutes played, broken down by position, across this
     training-week's already-played matches, via boxscore.aspx per match.
 
@@ -2403,11 +2784,13 @@ def fetch_weekly_position_minutes(session, schedule_root, our_team_id):
     excluded via NON_TRAINING_MATCH_TYPES rather than an allowlist, since
     cup/playoff minutes are still unconfirmed and shouldn't be silently
     excluded on a guess."""
-    week_start = most_recent_training_week_start(datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    week_start_dt = week_start_dt or most_recent_training_week_start(datetime.now(timezone.utc))
+    week_start = week_start_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    week_end = (week_start_dt + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
     minutes = {}
     for m in schedule_root.findall(".//match"):
         start = m.get("start", "")
-        if start < week_start:
+        if start < week_start or start >= week_end:
             continue
         if m.get("type") in NON_TRAINING_MATCH_TYPES:
             continue
@@ -3897,6 +4280,20 @@ def build_report(session, conn, team_key):
         data["next_game"] = fetch_next_game_analysis(session, conn, schedule, our_team_id, data["team"]["name"])
     except (BBApiError, requests.RequestException):
         data["next_game"] = None
+    # Full minutes of the previous training week (the daily run usually lands
+    # before that week's last evening game, so its running total is short).
+    try:
+        prev_ws = most_recent_training_week_start(datetime.now(timezone.utc)) - timedelta(days=7)
+        data["position_minutes_last_week"] = {
+            "week_start": prev_ws.astimezone(BRASILIA_TZ).strftime("%Y-%m-%d"),
+            "minutes": fetch_weekly_position_minutes(session, schedule, our_team_id, week_start_dt=prev_ws)}
+    except (BBApiError, requests.RequestException):
+        data["position_minutes_last_week"] = None
+    try:
+        data["conference_remaining"] = fetch_conference_remaining(session, data)
+    except (BBApiError, requests.RequestException):
+        data["conference_remaining"] = {}
+    enrich_offline(conn, team_key, data)
     # Only overwrite the persisted roster snapshot after a fully successful
     # run, so a failed run can't corrupt the diff baseline for next time.
     save_roster_xml(conn, team_key, roster)
