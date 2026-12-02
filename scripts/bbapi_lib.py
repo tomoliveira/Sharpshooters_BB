@@ -9,7 +9,7 @@ load_investment_ledger/save_investment_ledger, load_prev_roster_root/
 save_roster_xml) - a `state` table keyed by team_key, updated after each
 successful run.
 """
-import html, json, os, re, sys, xml.etree.ElementTree as ET
+import html, json, os, re, sqlite3, sys, xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import requests
@@ -618,6 +618,30 @@ def init_db(conn):
     )""")
     conn.execute("""CREATE TABLE IF NOT EXISTS league_boxscores_fetched (
         matchid TEXT PRIMARY KEY
+    )""")
+    # Cup games (see fetch_cup_games), kept apart from league_player_games so
+    # cup lines never leak into the league leaderboards. One row per finished
+    # cup match of ours, fetched once.
+    conn.execute("""CREATE TABLE IF NOT EXISTS cup_matches (
+        matchid TEXT PRIMARY KEY,
+        team_id TEXT NOT NULL,
+        match_date TEXT,
+        match_type TEXT,
+        opp_id TEXT,
+        opp_name TEXT,
+        is_home INTEGER,
+        team_score INTEGER,
+        opp_score INTEGER,
+        ratings_json TEXT
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS cup_player_games (
+        matchid TEXT NOT NULL,
+        player_id TEXT NOT NULL,
+        team_id TEXT NOT NULL,
+        player_name TEXT,
+        match_date TEXT,
+        stats_json TEXT NOT NULL,
+        PRIMARY KEY (matchid, player_id)
     )""")
     conn.commit()
 
@@ -4221,6 +4245,62 @@ def auto_league_top_players_html(data):
     return head + not_played + ranked
 
 
+# ---------------------------------------------------------------------------
+# Cup (Manager Tools page, My League > Cup). Our own finished cup games from
+# schedule.aspx, each boxscore fetched once into cup_matches/cup_player_games.
+# The exact type string BBAPI uses for cup games is not confirmed yet, so any
+# type whose family (text before the first ".") contains "cup" counts, and
+# data["match_types_seen"] records every type in our schedule so the first
+# real cup game can be checked against it.
+def _is_cup_type(match_type):
+    return "cup" in (match_type or "").lower().split(".")[0]
+
+def fetch_cup_games(session, conn, schedule_root, our_team_id):
+    done = {r[0] for r in conn.execute("SELECT matchid FROM cup_matches")}
+    fetched_now = 0
+    for m in schedule_root.findall(".//match"):
+        mtype = m.get("type")
+        if not _is_cup_type(mtype):
+            continue
+        matchid = m.get("id")
+        away, home = m.find("awayTeam"), m.find("homeTeam")
+        if not matchid or matchid in done or away is None or home is None:
+            continue
+        if away.findtext("score") is None or home.findtext("score") is None:
+            continue  # not played yet
+        try:
+            box = fetch(session, "boxscore.aspx", {"matchid": matchid})
+        except (BBApiError, requests.RequestException):
+            continue
+        date = (m.get("start") or "")[:10]
+        rating = _parse_boxscore_team_rating(box, our_team_id, mtype) or {}
+        is_home = home.get("id") == our_team_id
+        opp_el = away if is_home else home
+        try:
+            ts = int((home if is_home else away).findtext("score")); os_ = int(opp_el.findtext("score"))
+        except (TypeError, ValueError):
+            ts, os_ = rating.get("team_score"), rating.get("opp_score")
+        ratings = {k: rating.get(k) for k in ("outside_scoring", "inside_scoring", "outside_defense",
+                                               "inside_defense", "rebounding", "offensive_flow")}
+        conn.execute("INSERT OR REPLACE INTO cup_matches (matchid, team_id, match_date, match_type, opp_id, opp_name, is_home, "
+                     "team_score, opp_score, ratings_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     (matchid, our_team_id, date, mtype, opp_el.get("id"), team_name(opp_el), int(is_home), ts, os_, json.dumps(ratings)))
+        for team_id, pid, name, stats in _parse_boxscore_player_lines(box):
+            conn.execute("INSERT OR REPLACE INTO cup_player_games (matchid, player_id, team_id, player_name, match_date, stats_json) "
+                         "VALUES (?, ?, ?, ?, ?, ?)", (matchid, pid, team_id, name, date, json.dumps(stats)))
+        fetched_now += 1
+    conn.commit()
+    upcoming = []
+    for m in schedule_root.findall(".//match"):
+        away, home = m.find("awayTeam"), m.find("homeTeam")
+        if _is_cup_type(m.get("type")) and away is not None and home is not None and away.findtext("score") is None:
+            opp = away if home.get("id") == our_team_id else home
+            upcoming.append({"start": m.get("start"), "type": m.get("type"), "is_home": home.get("id") == our_team_id,
+                             "opp_id": opp.get("id"), "opp_name": team_name(opp)})
+    total = conn.execute("SELECT COUNT(*) FROM cup_matches WHERE team_id=?", (our_team_id,)).fetchone()[0]
+    return {"games": total, "fetched_this_run": fetched_now, "upcoming": upcoming}
+
+
 def build_report(session, conn, team_key):
     teaminfo = fetch(session, "teaminfo.aspx")
     roster = fetch(session, "roster.aspx")
@@ -4276,6 +4356,12 @@ def build_report(session, conn, team_key):
         data["league_top_players"] = fetch_league_top_players(session, conn, data["division_rows"], our_team_id)
     except (BBApiError, requests.RequestException):
         data["league_top_players"] = None
+    data["match_types_seen"] = sorted({m.get("type") for m in schedule.findall(".//match") if m.get("type")})
+    try:
+        data["cup"] = fetch_cup_games(session, conn, schedule, our_team_id)
+    except (BBApiError, requests.RequestException, sqlite3.Error) as e:
+        print(f"WARNING: cup fetch skipped: {e}")
+        data["cup"] = None
     try:
         data["next_game"] = fetch_next_game_analysis(session, conn, schedule, our_team_id, data["team"]["name"])
     except (BBApiError, requests.RequestException):

@@ -588,6 +588,45 @@ function leagueTeams() {
     note("Only games whose box score the daily job has fetched are counted, so GP can be lower than a team's real games played.") + "</div>";
 }
 
+function leagueCup() {
+  var hasTbl = q("SELECT name FROM sqlite_master WHERE type='table' AND name='cup_matches'").length > 0;
+  var C = D.cup || null, seen = D.match_types_seen || [];
+  if (!hasTbl || !C) {
+    return '<div class="card"><h2>Cup</h2><p>No cup data yet. The daily job starts saving cup games on its next run after this update.</p>' +
+      (seen.length ? '<p class="meta">Match types in your schedule: ' + seen.map(esc).join(", ") + "</p>" : "") + "</div>";
+  }
+  var ms = q("SELECT * FROM cup_matches WHERE team_id = ? ORDER BY match_date", [US]).map(function (m) {
+    var r = JSON.parse(m.ratings_json || "{}"); Object.keys(r).forEach(function (k) { m[k] = r[k]; });
+    m.res = m.team_score > m.opp_score ? "W" : "L"; m.diff = m.team_score - m.opp_score; return m;
+  });
+  var w = ms.filter(function (m) { return m.res === "W"; }).length;
+  var h = '<div class="card"><h2>Cup run <span class="meta">' + w + "–" + (ms.length - w) + "</span></h2>";
+  if ((C.upcoming || []).length) {
+    h += '<div class="grid" style="margin-bottom:12px">' + C.upcoming.map(function (u) { return stat("Next cup game", (u.is_home ? "vs " : "@ ") + esc(u.opp_name), dateStr(u.start)); }).join("") + "</div>";
+  }
+  h += ms.length ? table([
+    { k: "match_date", l: "Date" }, { k: "is_home", l: "", f: function (r) { return r.is_home ? "Home" : "Away"; } },
+    { k: "opp_name", l: "Opponent" }, { k: "res", l: "", f: function (r) { return '<span class="' + r.res + '">' + r.res + "</span>"; } },
+    { k: "team_score", l: "Score", f: function (r) { return r.team_score + "–" + r.opp_score; } },
+    { k: "diff", l: "Diff", n: 1, f: function (r) { return (r.diff > 0 ? "+" : "") + r.diff; } }
+  ].concat(RATINGS.map(function (r) { return { k: r[0], l: r[1].split(" ").map(function (x) { return x.charAt(0); }).join(""), n: 1, f: function (x) { return fmt(x[r[0]], 1); } }; })), ms, { sort: "match_date" })
+    : '<p class="meta">No finished cup games stored yet.' + (seen.length ? " Match types in your schedule: " + seen.map(esc).join(", ") + "." : "") + "</p>";
+  h += "</div>";
+  var agg = {};
+  q("SELECT player_id, player_name, stats_json FROM cup_player_games WHERE team_id = ?", [US]).forEach(function (r) {
+    var s = JSON.parse(r.stats_json); if (!s.min) return;
+    var a = agg[r.player_id] = agg[r.player_id] || { name: r.player_name, gp: 0, min: 0, pts: 0, reb: 0, ast: 0, stl: 0, blk: 0, to: 0, fgm: 0, fga: 0, ftm: 0, fta: 0, tpm: 0, tpa: 0 };
+    a.gp++; ["min", "pts", "reb", "ast", "stl", "blk", "to", "fgm", "fga", "ftm", "fta", "tpm", "tpa"].forEach(function (k) { a[k] += s[k] || 0; });
+  });
+  var rows = Object.keys(agg).map(function (id) { var a = agg[id]; return { name: a.name, gp: a.gp, mpg: a.min / a.gp, ppg: a.pts / a.gp, rpg: a.reb / a.gp, apg: a.ast / a.gp, spg: a.stl / a.gp, bpg: a.blk / a.gp,
+    fg: a.fga ? a.fgm / a.fga : null, tp: a.tpa ? a.tpm / a.tpa : null, eff: (a.pts + a.reb + a.ast + a.stl + a.blk - (a.fga - a.fgm) - (a.fta - a.ftm) - a.to) / a.gp }; });
+  if (rows.length) {
+    var c = function (k, l, d, p) { return { k: k, l: l, n: 1, f: function (r) { return p ? pct(r[k]) : fmt(r[k], d); } }; };
+    h += '<div class="card"><h2>Our players in the cup</h2>' + table([{ k: "name", l: "Player" }, { k: "gp", l: "GP", n: 1 }, c("mpg", "MPG", 1), c("ppg", "PTS", 1), c("rpg", "REB", 1), c("apg", "AST", 1), c("spg", "STL", 1), c("bpg", "BLK", 1), c("fg", "FG%", 0, 1), c("tp", "3P%", 0, 1), c("eff", "EFF", 1)], rows, { sort: "eff" }) + "</div>";
+  }
+  return h;
+}
+
 // ---------- ARENA MANAGEMENT ----------
 function arenaMgmt() {
   var A = D.arena_live || {}, LA = D.league_arenas || {}, rows = arenaRevenueRows();
@@ -630,11 +669,12 @@ function arenaMgmt() {
 }
 
 function missing() {
-  return '<div class="card"><h2>Not in this version yet</h2><p>These Buzzer Manager tools need BBAPI data the daily job does not store yet:</p><ul>' +
+  return '<div class="card"><h2>Not in this version yet</h2><p>Planned for later versions (see <code>MANAGER_TOOLS_BACKLOG.md</code> in the repo):</p><ul>' +
     "<li><b>Flag chasing</b>: needs each opponent's country (BBAPI <code>teaminfo</code> per team).</li>" +
-    "<li><b>Cup</b>: needs cup bracket and results (cup matches in <code>schedule</code> plus box scores).</li>" +
     "<li><b>Draft</b>: needs the draft list (BBAPI draft/prospects data).</li>" +
-    "<li><b>Statistics by player / team for cup and private-league games</b>: the job only stores league box scores now.</li></ul>" +
+    "<li><b>Staff Management</b>: from Buzzer Manager's Tools menu.</li>" +
+    "<li><b>Salary estimation</b>: on hold until the salary model is reworked.</li>" +
+    "<li><b>Skill-based lineup</b>: needs agreed position weights.</li></ul>" +
     "<p>Adding them means extending <code>scripts/update_db.py</code> so the daily Action fetches and stores them.</p></div>";
 }
 
@@ -642,7 +682,7 @@ function missing() {
 var TABS = [
   ["My Team", [["Overview", teamOverview], ["Schedule", teamSchedule], ["Next game", teamNextGame], ["Arena", teamArena], ["Records", teamRecords], ["Game shape & DMI", teamEvolution]]],
   ["My Players", [["Roster", playersRoster], ["Training", playersTraining], ["Comparison", playersComparison], ["Evaluation", playersEvaluation], ["Lineup", playersLineup]]],
-  ["My League", [["Standings", leagueStandings], ["Power rankings", leaguePower], ["Player stats", leaguePlayers], ["Team stats", leagueTeams]]],
+  ["My League", [["Standings", leagueStandings], ["Power rankings", leaguePower], ["Player stats", leaguePlayers], ["Team stats", leagueTeams], ["Cup", leagueCup]]],
   ["Arena Management", [["Pricing", arenaMgmt]]],
   ["Coming later", [["Missing tools", missing]]]
 ];
